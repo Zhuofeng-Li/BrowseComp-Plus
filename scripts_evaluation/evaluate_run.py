@@ -1,6 +1,7 @@
 import argparse
 import csv
 import json
+import os
 import re
 import sys
 from collections import defaultdict
@@ -9,10 +10,14 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 import numpy as np
+from openai import OpenAI
 from tqdm import tqdm
 from vllm import LLM, SamplingParams
+import dotenv
 
 sys.path.append(str(Path(__file__).parent.parent))
+
+dotenv.load_dotenv()
 
 GRADER_TEMPLATE = """
 Judge whether the following [response] to [question] is correct or not based on the precise and unambiguous [correct_answer] below.
@@ -425,6 +430,16 @@ def main():
         default=1,
         help="Tensor parallel size for vLLM",
     )
+    parser.add_argument(
+        "--use_openai",
+        action="store_true",
+        help="Use OpenAI API instead of vLLM for evaluation",
+    )
+    parser.add_argument(
+        "--base_url",
+        default=None,
+        help="Custom API base URL for OpenAI-compatible APIs (only used with --use_openai)",
+    )
     args = parser.parse_args()
 
     input_dir = Path(args.input_dir)
@@ -456,14 +471,30 @@ def main():
 
     all_results = []
 
-    # Initialize vLLM engine and sampling params
-    llm = LLM(model=args.model, tensor_parallel_size=args.tensor_parallel_size)
-    sampling_params = SamplingParams(
-        temperature=args.temperature,
-        top_p=args.top_p,
-        top_k=args.top_k,
-        max_tokens=args.max_output_tokens,
-    )
+    # Initialize model based on API type
+    if args.use_openai:
+        # Initialize OpenAI client
+        api_key = os.environ.get("OPENAI_API_KEY")
+        if not api_key:
+            raise ValueError(
+                "OPENAI_API_KEY environment variable must be set when using --use_openai"
+            )
+        client_kwargs = {"api_key": api_key}
+        if args.base_url:
+            client_kwargs["base_url"] = args.base_url
+        openai_client = OpenAI(**client_kwargs)
+        llm = None
+        sampling_params = None
+    else:
+        # Initialize vLLM engine and sampling params
+        llm = LLM(model=args.model, tensor_parallel_size=args.tensor_parallel_size)
+        sampling_params = SamplingParams(
+            temperature=args.temperature,
+            top_p=args.top_p,
+            top_k=args.top_k,
+            max_tokens=args.max_output_tokens,
+        )
+        openai_client = None
 
     detected_model_name: Optional[str] = None
     first_run_path: Optional[Path] = json_files[0] if json_files else None
@@ -568,29 +599,19 @@ def main():
             }
         )
 
-    for i in tqdm(
-        range(0, len(pending_items), args.batch_size), desc="Evaluating", unit="batch"
-    ):
-        batch = pending_items[i : i + args.batch_size]
-        messages_list = [
-            [{"role": "user", "content": item["judge_prompt"]}] for item in batch
-        ]
-        try:
-            outputs = llm.chat(
-                messages_list,
-                sampling_params,
-                chat_template_kwargs={"enable_thinking": False},
-            )
-        except Exception as e:
-            print(f"Error running vLLM batch {i}//{args.batch_size}: {e}")
-            continue
-
-        for item, out in zip(batch, outputs or []):
-            judge_text = ""
+    if args.use_openai:
+        # OpenAI API mode - process sequentially
+        for item in tqdm(pending_items, desc="Evaluating", unit="query"):
             try:
-                if getattr(out, "outputs", None):
-                    judge_text = out.outputs[0].text or ""
-            except Exception:
+                completion = openai_client.chat.completions.create(
+                    model=args.model,
+                    messages=[{"role": "user", "content": item["judge_prompt"]}],
+                    temperature=args.temperature,
+                    max_tokens=args.max_output_tokens,
+                )
+                judge_text = completion.choices[0].message.content or ""
+            except Exception as e:
+                print(f"Error calling OpenAI API for query {item['query_id']}: {e}")
                 judge_text = ""
 
             judge_result = parse_judge_response(judge_text)
@@ -620,7 +641,7 @@ def main():
                 },
                 "model_info": {
                     "judge_model": args.model,
-                    "max_output_tokens": args.max_output_tokens,
+                    "max_tokens": args.max_output_tokens,
                 },
             }
             try:
@@ -629,6 +650,69 @@ def main():
             except Exception as e:
                 print(f"Error saving evaluation to {item['eval_path']}: {e}")
             all_results.append(result)
+    else:
+        # vLLM mode - process in batches
+        for i in tqdm(
+            range(0, len(pending_items), args.batch_size), desc="Evaluating", unit="batch"
+        ):
+            batch = pending_items[i : i + args.batch_size]
+            messages_list = [
+                [{"role": "user", "content": item["judge_prompt"]}] for item in batch
+            ]
+            try:
+                outputs = llm.chat(
+                    messages_list,
+                    sampling_params,
+                    chat_template_kwargs={"enable_thinking": False},
+                )
+            except Exception as e:
+                print(f"Error running vLLM batch {i}//{args.batch_size}: {e}")
+                continue
+
+            for item, out in zip(batch, outputs or []):
+                judge_text = ""
+                try:
+                    if getattr(out, "outputs", None):
+                        judge_text = out.outputs[0].text or ""
+                except Exception:
+                    judge_text = ""
+
+                judge_result = parse_judge_response(judge_text)
+                cited_docids = extract_citations_from_response(item["response"])
+                citation_metrics_positives = compute_citation_metrics(
+                    cited_docids, qrel_evidence.get(str(item["query_id"]), [])
+                )
+
+                result = {
+                    "json_path": str(item["json_path"]),
+                    "query_id": item["query_id"],
+                    "question": item["gt_question"],
+                    "response": item["response"],
+                    "correct_answer": item["correct_answer"],
+                    "is_completed": True,
+                    "judge_prompt": item["judge_prompt"],
+                    "judge_response": judge_text,
+                    "judge_result": judge_result,
+                    "tool_call_counts": item["tool_call_counts"],
+                    "citations": {
+                        "cited_docids": cited_docids,
+                        "metrics": citation_metrics_positives,
+                    },
+                    "retrieval": {
+                        "retrieved_docids": sorted(list(item["retrieved_docids_set"])),
+                        "recall": item["retrieval_recall"],
+                    },
+                    "model_info": {
+                        "judge_model": args.model,
+                        "max_output_tokens": args.max_output_tokens,
+                    },
+                }
+                try:
+                    with item["eval_path"].open("w", encoding="utf-8") as f:
+                        json.dump(result, f, indent=2, ensure_ascii=False)
+                except Exception as e:
+                    print(f"Error saving evaluation to {item['eval_path']}: {e}")
+                all_results.append(result)
 
     print(f"\nProcessed {len(all_results)} evaluations")
 
@@ -817,3 +901,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+"""
+python scripts_evaluation/evaluate_run.py --input_dir runs/qwen3-8/tongyi --use_openai 
+"""

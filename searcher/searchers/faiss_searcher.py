@@ -208,7 +208,7 @@ class FaissSearcher(BaseSearcher):
             ds = load_dataset(
                 self.args.dataset_name, split="train", cache_dir=cache_dir
             )
-            self.docid_to_text = {row["docid"]: row["text"] for row in ds}
+            self.docid_to_text = {str(row["docid"]): row["text"] for row in ds}
             logger.info(f"Loaded {len(self.docid_to_text)} passages from dataset")
         except Exception as e:
             if "doesn't exist on the Hub or cannot be accessed" in str(e):
@@ -273,14 +273,13 @@ class FaissSearcher(BaseSearcher):
         results = []
         for score, index in zip(all_scores[0], psg_indices[0]):
             passage_id = self.lookup[index]
-            passage_text = self.docid_to_text.get(passage_id, "Text not found")
+            passage_text = self.docid_to_text.get(str(passage_id), "Text not found")
 
             results.append(
-                {"docid": passage_id, "score": float(score), "text": passage_text}
+                {"docid": str(passage_id), "score": float(score), "text": passage_text}
             )
 
         return results
-
     def get_document(self, docid: str) -> Optional[Dict[str, Any]]:
         if not self.docid_to_text:
             raise RuntimeError("Dataset not loaded")

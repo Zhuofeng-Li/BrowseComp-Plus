@@ -161,16 +161,20 @@ def process_tsv_dataset(tsv_path: str, agent: MultiTurnReactAgent, args, output_
     remaining = [(qid, qtext) for qid, qtext in queries if qid not in processed_ids]
     
     print(f"Processing {len(remaining)} remaining queries (skipping {len(processed_ids)}) from {dataset_path}")
-    
+
+    stats = {"success": 0, "failed": 0}
+
     def handle_single_query(qid: str, qtext: str):
         task_data = {
             "item": {"question": qtext, "answer": ""},
             "planning_port": args.port
         }
-        
+
         try:
             result = agent._run(task_data, args.model)
             persist_response(output_dir, qid, qtext, result, args)
+            stats["success"] += 1
+            return qid, True
         except Exception as exc:
             print(f"Error processing query {qid}: {exc}")
             error_result = {
@@ -179,17 +183,23 @@ def process_tsv_dataset(tsv_path: str, agent: MultiTurnReactAgent, args, output_
                 "prediction": "[Failed]"
             }
             persist_response(output_dir, qid, qtext, error_result, args)
-    
+            stats["failed"] += 1
+            return qid, False
+
     if args.num_threads <= 1:
         with tqdm(remaining, desc="Queries", unit="query") as pbar:
             for qid, qtext in pbar:
+                pbar.set_description(f"Processing {qid}")
                 handle_single_query(qid, qtext)
+                pbar.set_postfix({"success": stats["success"], "failed": stats["failed"]})
     else:
         with ThreadPoolExecutor(max_workers=args.num_threads) as executor, \
              tqdm(total=len(remaining), desc="Queries", unit="query") as pbar:
-            futures = [executor.submit(handle_single_query, qid, qtext) for qid, qtext in remaining]
-            
-            for _ in as_completed(futures):
+            futures = {executor.submit(handle_single_query, qid, qtext): qid for qid, qtext in remaining}
+
+            for future in as_completed(futures):
+                qid, success = future.result()
+                pbar.set_postfix({"success": stats["success"], "failed": stats["failed"], "last": qid})
                 pbar.update(1)
 
 
@@ -270,3 +280,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+"""
+python search_agent/tongyi_client.py --output-dir runs/tongyi_qwen3-8_miroverse_10k --searcher-type faiss --index-path "/home/ubuntu/jianwen-us-midwest-1/panlu/zhuofeng-tamu/GPT-OSS-BrowseCompPlus-Eval/embedding/miroverse-10k/qwen3-embedding-8b/corpus.shard*.pkl" --model-name "Qwen/Qwen3-Embedding-8B" --normalize --num-threads 10
+"""
