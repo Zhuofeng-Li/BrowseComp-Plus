@@ -200,15 +200,28 @@ class FaissSearcher(BaseSearcher):
 
         try:
             dataset_cache = os.getenv("HF_DATASETS_CACHE")
-            if dataset_cache:
-                cache_dir = dataset_cache
-            else:
-                cache_dir = None
+            cache_dir = dataset_cache if dataset_cache else None
 
-            ds = load_dataset(
-                self.args.dataset_name, split="train", cache_dir=cache_dir
-            )
-            self.docid_to_text = {row["docid"]: row["text"] for row in ds}
+            try:
+                ds = load_dataset(
+                    self.args.dataset_name, split="train", cache_dir=cache_dir
+                )
+            except Exception:
+                # Fallback: inspect repo files and load with explicit format.
+                # Needed for datasets that only have raw files (e.g. jsonl.gz)
+                # without a dataset loading script (e.g. PeterJinGo/wiki-18-corpus).
+                from huggingface_hub import HfApi
+                api = HfApi()
+                repo_files = [
+                    f for f in api.list_repo_files(self.args.dataset_name, repo_type="dataset")
+                    if not f.startswith(".")
+                ]
+                fmt = "parquet" if any(f.endswith(".parquet") for f in repo_files) else "json"
+                data_files = [f"hf://datasets/{self.args.dataset_name}/{f}" for f in repo_files]
+                ds = load_dataset(fmt, data_files={"train": data_files}, split="train")
+
+            text_field = "text" if "text" in ds.column_names else "contents"
+            self.docid_to_text = {str(row["docid"]): row[text_field] for row in ds}
             logger.info(f"Loaded {len(self.docid_to_text)} passages from dataset")
         except Exception as e:
             if "doesn't exist on the Hub or cannot be accessed" in str(e):

@@ -7,6 +7,7 @@ from enum import Enum
 from .base import BaseSearcher
 from .bm25_searcher import BM25Searcher
 from .custom_searcher import CustomSearcher
+from .e5_searcher import E5Searcher
 from .faiss_searcher import FaissSearcher, ReasonIrSearcher
 
 
@@ -16,6 +17,7 @@ class SearcherType(Enum):
     BM25 = ("bm25", BM25Searcher)
     FAISS = ("faiss", FaissSearcher)
     REASONIR = ("reasonir", ReasonIrSearcher)
+    E5 = ("e5", E5Searcher)
     CUSTOM = (
         "custom",
         CustomSearcher,
