@@ -125,8 +125,20 @@ def make_request_with_retry(client, max_retries=5, delay=60.0, **kwargs):
             time.sleep(wait_time)
 
         except APIError as e:
-            print(f"[Error] API error: {e}")
-            raise e
+            retryable = (
+                e.status_code in (400, 408, 409, 500, 502, 503, 529)
+                and "MCP" in str(e)
+            ) or e.status_code in (408, 409, 500, 502, 503, 529)
+            if retryable and attempt < max_retries - 1:
+                wait_time = delay * (attempt + 1)
+                print(
+                    f"[Warning] Retryable API error (attempt {attempt + 1}/{max_retries}), "
+                    f"retrying in {wait_time}s: {e}"
+                )
+                time.sleep(wait_time)
+            else:
+                print(f"[Error] API error: {e}")
+                raise e
         except Exception as e:
             print(f"[Error] Unexpected error: {e}")
             raise e
@@ -196,6 +208,14 @@ def main(args):
                     return
             except OSError:
                 pass
+        elif qstr.lower().endswith(".jsonl"):
+            potential_path = Path(qstr)
+            try:
+                if potential_path.is_file():
+                    _process_jsonl_dataset(str(potential_path), client, args)
+                    return
+            except OSError:
+                pass
 
     thinking_enabled = not args.no_thinking
 
@@ -256,11 +276,25 @@ def handle_complete_conversation(
             if response.stop_reason != "pause_turn":
                 break
 
-            if previous_responses[-1]["content"][-1].type == "mcp_tool_use":
-                previous_responses[-1]["content"].pop()
+            # Remove orphaned mcp_tool_use blocks (no matching mcp_tool_result)
+            content = list(previous_responses[-1]["content"])
+            result_ids = {
+                block.tool_use_id
+                for block in content
+                if getattr(block, "type", None) == "mcp_tool_result"
+            }
+            content = [
+                block
+                for block in content
+                if getattr(block, "type", None) != "mcp_tool_use"
+                or getattr(block, "id", None) in result_ids
+            ]
+            previous_responses[-1]["content"] = content
 
             pause_restarts += 1
-            request_body["messages"] = [query_message] + previous_responses
+            request_body["messages"] = [query_message] + previous_responses + [
+                {"role": "user", "content": "Please continue."}
+            ]
     except Exception as e:
         print(f"[Error] Failed to create message after all retries: {e}")
         raise e
@@ -504,20 +538,106 @@ def _process_tsv_dataset(tsv_path: str, client: Anthropic, args):
                 pbar.update(1)
 
 
+def _process_jsonl_dataset(jsonl_path: str, client: Anthropic, args):
+
+    dataset_path = Path(jsonl_path)
+    if not dataset_path.is_file():
+        raise FileNotFoundError(f"JSONL file not found: {jsonl_path}")
+
+    out_dir = Path(args.output_dir).expanduser().resolve()
+
+    queries: list[tuple[str, str]] = []
+    with dataset_path.open(encoding="utf-8") as f:
+        for lineno, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            qid = str(row["query_id"])
+            qtext = row["query"]
+            queries.append((qid, qtext))
+
+    processed_ids: set[str] = set()
+    if out_dir.exists():
+        for json_path in out_dir.glob("run_*.json"):
+            try:
+                with json_path.open("r", encoding="utf-8") as jf:
+                    meta = json.load(jf)
+                    qid_saved = meta.get("query_id")
+                    if qid_saved:
+                        processed_ids.add(str(qid_saved))
+            except Exception:
+                continue
+
+    remaining = [(qid, qtext) for qid, qtext in queries if qid not in processed_ids]
+
+    print(
+        f"Processing {len(remaining)} remaining queries (skipping {len(processed_ids)}) from {dataset_path} …"
+    )
+
+    def _handle_single_query(qid: str, qtext: str):
+
+        iter_args = argparse.Namespace(**vars(args))
+        iter_args.query = qtext
+
+        thinking_enabled = not iter_args.no_thinking
+
+        request_body = build_request(
+            query=qtext,
+            model=iter_args.model,
+            max_tokens=iter_args.max_tokens,
+            mcp_url=iter_args.mcp_url,
+            mcp_name=iter_args.mcp_name,
+            system_prompt=iter_args.system,
+            thinking_enabled=thinking_enabled,
+            thinking_budget=iter_args.thinking_budget,
+            query_template=iter_args.query_template,
+            temperature=iter_args.temperature,
+            top_p=iter_args.top_p,
+        )
+
+        try:
+            handle_complete_conversation(
+                client,
+                request_body,
+                iter_args,
+                query_id=qid,
+                max_pause_attempts=iter_args.max_pause_attempts,
+            )
+        except Exception as exc:
+            print(f"[Error] Query id={qid} failed: {exc}")
+
+    if args.num_threads <= 1:
+        for qid, qtext in tqdm(remaining, desc="Queries", unit="query"):
+            _handle_single_query(qid, qtext)
+    else:
+        with (
+            ThreadPoolExecutor(max_workers=args.num_threads) as executor,
+            tqdm(total=len(remaining), desc="Queries", unit="query") as pbar,
+        ):
+            futures = [
+                executor.submit(_handle_single_query, qid, qtext)
+                for qid, qtext in remaining
+            ]
+
+            for _ in as_completed(futures):
+                pbar.update(1)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="Call Anthropic Messages API with MCP connector and local MCP retrieval server."
     )
     parser.add_argument(
         "--query",
-        default="topics-qrels/queries.tsv",
+        default="topics-qrels/queries_sampled100.tsv",
         help="User query to send to Claude. If the query contains spaces, wrap it in quotes.",
     )
     parser.add_argument(
         "--model",
         default="claude-sonnet-4-20250514",
         help="Model name (default: %(default)s)",
-    )
+    ) 
     parser.add_argument(
         "--max_tokens",
         type=int,
